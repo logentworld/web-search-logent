@@ -30,42 +30,29 @@ class WebSearchPlugin : LogentPlugin {
     @Volatile
     private var host: PluginHost? = null
 
-    private val client = WebSearchClient(
-        transport = HostSearchTransport { host },
-        braveApiKey = { host?.setting(BRAVE_API_KEY).orEmpty() },
-    )
+    private val client: WebSearchClient by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        WebSearchClient(
+            transport = HostSearchTransport { host },
+            braveApiKey = { host?.setting(BRAVE_API_KEY).orEmpty() },
+        )
+    }
 
-    override fun settings(): List<PluginSetting> = listOf(
-        PluginSetting(
-            key = BRAVE_API_KEY,
-            title = "Brave Search API 키",
-            description = "Brave Search API 키예요. 비워 두면 DuckDuckGo·Jina·Bing 무키 경로로 폴백해요. " +
-                "키는 앱 설정에만 저장되고 셸 인자·로그·프롬프트에 넣지 않아요.",
-            kind = PluginSettingKind.SECRET,
-            defaultValue = "",
-        ),
-    )
-
-    override fun tools(): List<PluginTool> = listOf(
-        PluginTool(
-            spec = toolSpec(
-                name = "web_search",
-                description = "Brave Search API → DuckDuckGo → Jina → Bing 순으로 웹을 검색해 제목·URL·요약을 돌려준다. " +
-                    "Brave 키는 설정에 있으면 쓰고, 없으면 무키 경로로 폴백한다. " +
-                    "결과가 없거나 차단되면 web_fetch로 공식 문서 URL을 직접 읽어라. 출처를 인용할 때 URL을 사용한다.",
-                required = listOf("query"),
-            ) {
-                stringProperty("query", "검색어")
-                integerProperty("limit", "결과 수 1~10. 기본 5.", 1, 10)
-                stringProperty("recency", "최근 기간 필터", listOf("day", "week", "month", "year"))
+    private val toolList: List<PluginTool> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        listOf(
+            PluginTool(
+                spec = TOOL_SPEC,
+                access = TOOL_ACCESS,
+                childVisible = true,
+                label = "웹 검색",
+            ) { arguments, _ ->
+                search(arguments)
             },
-            access = setOf(ToolAccess.READ_ONLY),
-            childVisible = true,
-            label = "웹 검색",
-        ) { arguments, _ ->
-            search(arguments)
-        },
-    )
+        )
+    }
+
+    override fun settings(): List<PluginSetting> = SETTINGS
+
+    override fun tools(): List<PluginTool> = toolList
 
     override suspend fun ensureReady(host: PluginHost): Result<Unit> {
         this.host = host
@@ -74,8 +61,8 @@ class WebSearchPlugin : LogentPlugin {
 
     private suspend fun search(arguments: JsonObject): ToolResult {
         val query = arguments.text("query")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return ToolResult("query가 필요해요.", isError = true)
-        if (query.length > MAX_QUERY_LENGTH) return ToolResult("검색어가 너무 깁니다.", isError = true)
+            ?: return MISSING_QUERY_RESULT
+        if (query.length > MAX_QUERY_LENGTH) return QUERY_TOO_LONG_RESULT
         val limit = (arguments.integer("limit") ?: DEFAULT_LIMIT).coerceIn(1, 10)
         val recency = when (arguments.text("recency")?.lowercase()) {
             "day" -> "d"
@@ -99,5 +86,32 @@ class WebSearchPlugin : LogentPlugin {
         const val BRAVE_API_KEY = "brave_api_key"
         const val MAX_QUERY_LENGTH = 300
         const val DEFAULT_LIMIT = 5
+
+        val TOOL_ACCESS = setOf(ToolAccess.READ_ONLY)
+        val MISSING_QUERY_RESULT = ToolResult("query가 필요해요.", isError = true)
+        val QUERY_TOO_LONG_RESULT = ToolResult("검색어가 너무 깁니다.", isError = true)
+
+        val SETTINGS = listOf(
+            PluginSetting(
+                key = BRAVE_API_KEY,
+                title = "Brave Search API 키",
+                description = "Brave Search API 키예요. 비워 두면 DuckDuckGo·Jina·Bing 무키 경로로 폴백해요. " +
+                    "키는 앱 설정에만 저장되고 셸 인자·로그·프롬프트에 넣지 않아요.",
+                kind = PluginSettingKind.SECRET,
+                defaultValue = "",
+            ),
+        )
+
+        val TOOL_SPEC = toolSpec(
+            name = "web_search",
+            description = "Brave Search API → DuckDuckGo → Jina → Bing 순으로 웹을 검색해 제목·URL·요약을 돌려준다. " +
+                "Brave 키는 설정에 있으면 쓰고, 없으면 무키 경로로 폴백한다. " +
+                "결과가 없거나 차단되면 web_fetch로 공식 문서 URL을 직접 읽어라. 출처를 인용할 때 URL을 사용한다.",
+            required = listOf("query"),
+        ) {
+            stringProperty("query", "검색어")
+            integerProperty("limit", "결과 수 1~10. 기본 5.", 1, 10)
+            stringProperty("recency", "최근 기간 필터", listOf("day", "week", "month", "year"))
+        }
     }
 }

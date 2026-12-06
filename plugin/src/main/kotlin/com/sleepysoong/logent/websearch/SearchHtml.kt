@@ -1,6 +1,9 @@
 package com.sleepysoong.logent.websearch
 
+import java.net.URL
 import java.net.URLDecoder
+import java.nio.CharBuffer
+import java.util.Base64
 
 /** 검색 결과 한 건이에요. [url]은 리다이렉트 래퍼를 벗긴 실제 주소예요. */
 internal data class SearchHit(val title: String, val url: String, val snippet: String)
@@ -13,12 +16,13 @@ internal data class SearchHit(val title: String, val url: String, val snippet: S
  */
 internal object SearchHtml {
     private const val MAX_PARSE_CHARS = 512 * 1024
+    private const val MAX_URL_CHARS = 2_048
+    private const val MAX_INITIAL_CAPACITY = 32
 
-    private val IC = setOf(RegexOption.IGNORE_CASE)
     private val ICA = setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
 
     private val TAG = Regex("<[^>]*>")
-    private val WHITESPACE = Regex("[\\s\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]+")
+    private val SPACE_BEFORE_PUNCT = Regex("\\s+([.,!?;:)\\]])")
     private val HREF_ATTR = Regex("href\\s*=\\s*([\"'])(.*?)\\1", ICA)
 
     private val TITLE_LINK = Regex(
@@ -30,6 +34,8 @@ internal object SearchHtml {
         ICA,
     )
     private val MD_LINK = Regex("^\\s*\\d+\\.\\s*\\[(.*?)\\]\\((.*?)\\)\\s*$")
+    private val MD_ESCAPE = Regex("\\\\([\\\\`*_{}\\[\\]()#+.!>-])")
+    private val MD_HEADING = Regex("^\\s*#+\\s*")
     private val BING_BLOCK = Regex("<li class=\"b_algo\".*?</li>", ICA)
     private val BING_LINK = Regex("<h2[^>]*>.*?<a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", ICA)
     private val BING_SNIPPET = Regex("<p[^>]*>(.*?)</p>", ICA)
@@ -54,9 +60,9 @@ internal object SearchHtml {
     fun decodeEntities(value: String): String {
         if (value.indexOf('&') < 0) return value
         return ENTITY.replace(value) { match ->
-            val body = match.groupValues[1]
-            if (body.startsWith("#")) {
-                numericEntity(body.substring(1)) ?: match.value
+            val body = match.groups[1]?.value ?: return@replace match.value
+            if (body[0] == '#') {
+                numericEntity(body) ?: match.value
             } else {
                 ENTITIES[body] ?: ENTITIES[body.lowercase()] ?: match.value
             }
@@ -67,31 +73,40 @@ internal object SearchHtml {
     fun parseDuckDuckGo(html: String, limit: Int): List<SearchHit> {
         if (html.isEmpty() || limit <= 0) return emptyList()
         val source = cap(html)
-        val links = TITLE_LINK.findAll(source).toList()
-        if (links.isEmpty()) return emptyList()
+        val iterator = TITLE_LINK.findAll(source).iterator()
+        if (!iterator.hasNext()) return emptyList()
 
-        val hits = ArrayList<SearchHit>(minOf(links.size, limit))
-        val seen = HashSet<String>()
-        for ((index, link) in links.withIndex()) {
-            val tagEnd = link.value.indexOf('>')
-            val href = if (tagEnd >= 0) {
-                HREF_ATTR.find(link.value.substring(0, tagEnd))?.groupValues?.get(2).orEmpty()
+        val initialCap = minOf(limit, MAX_INITIAL_CAPACITY)
+        val hits = ArrayList<SearchHit>(initialCap)
+        val seen = HashSet<String>(initialCap * 2)
+        // 1-lookahead로 순회해 limit에 도달하면 남은 HTML 매칭을 즉시 중단해요.
+        var current: MatchResult? = iterator.next()
+        while (current != null) {
+            val next = if (iterator.hasNext()) iterator.next() else null
+            val linkStart = current.range.first
+            val linkEnd = current.range.last + 1
+            val tagEnd = source.indexOf('>', linkStart)
+            val href = if (tagEnd in linkStart until linkEnd) {
+                HREF_ATTR.find(CharBuffer.wrap(source, linkStart, tagEnd))?.groups?.get(2)?.value.orEmpty()
             } else {
                 ""
             }
-            val url = normalizeResultUrl(cleanUrl(href)) ?: continue
-            if (!seen.add(url)) continue
-
-            val nextStart = links.getOrNull(index + 1)?.range?.first ?: source.length
-            val snippetMatch = SNIPPET.find(source, link.range.last + 1)
-            val snippet = if (snippetMatch != null && snippetMatch.range.first < nextStart) {
-                inlineText(snippetMatch.groupValues[2]).take(400)
-            } else {
-                ""
+            val url = normalizeResultUrl(cleanUrl(href))
+            if (url != null && seen.add(url)) {
+                val nextStart = next?.range?.first ?: source.length
+                val snippet = if (linkEnd < nextStart) {
+                    SNIPPET.find(CharBuffer.wrap(source, linkEnd, nextStart))
+                        ?.groups?.get(2)?.value
+                        ?.let { inlineText(it).take(400) }
+                        .orEmpty()
+                } else {
+                    ""
+                }
+                val title = inlineText(current.groups[1]?.value.orEmpty()).take(200)
+                hits += SearchHit(title, url, snippet)
+                if (hits.size >= limit) break
             }
-
-            hits += SearchHit(inlineText(link.groupValues[1]).take(200), url, snippet)
-            if (hits.size >= limit) break
+            current = next
         }
         return hits
     }
@@ -100,39 +115,41 @@ internal object SearchHtml {
     fun parseMarkdownResults(markdown: String, limit: Int): List<SearchHit> {
         if (markdown.isEmpty() || limit <= 0) return emptyList()
         val source = cap(markdown)
-        val hits = ArrayList<SearchHit>(limit)
-        val seen = HashSet<String>()
+        val initialCap = minOf(limit, MAX_INITIAL_CAPACITY)
+        val hits = ArrayList<SearchHit>(initialCap)
+        val seen = HashSet<String>(initialCap * 2)
         var title: String? = null
         var url: String? = null
         val snippet = StringBuilder()
+
+        fun flush(): Boolean {
+            val currentTitle = title
+            val currentUrl = url
+            if (currentTitle != null && currentUrl != null && seen.add(currentUrl)) {
+                val cleanSnippet = if (snippet.isNotEmpty()) cleanMarkdown(snippet.toString()).take(400) else ""
+                hits += SearchHit(
+                    cleanMarkdown(currentTitle).take(200),
+                    currentUrl,
+                    cleanSnippet,
+                )
+                if (hits.size >= limit) return true
+            }
+            return false
+        }
+
         for (line in source.lineSequence()) {
             val match = MD_LINK.find(line)
             if (match != null) {
-                val currentUrl = url
-                if (title != null && currentUrl != null && seen.add(currentUrl)) {
-                    hits += SearchHit(
-                        cleanMarkdown(title.orEmpty()).take(200),
-                        currentUrl,
-                        cleanMarkdown(snippet.toString()).take(400),
-                    )
-                    if (hits.size >= limit) return hits
-                }
-                title = match.groupValues[1]
-                url = normalizeResultUrl(cleanUrl(match.groupValues[2]))
+                if (flush()) return hits
+                title = match.groups[1]?.value.orEmpty()
+                url = normalizeResultUrl(cleanUrl(match.groups[2]?.value.orEmpty()))
                 snippet.setLength(0)
-            } else if (title != null && line.isNotBlank() && snippet.length < 600) {
+            } else if (title != null && snippet.length < 600 && line.isNotBlank()) {
                 if (snippet.isNotEmpty()) snippet.append(' ')
                 snippet.append(line.trim())
             }
         }
-        val currentUrl = url
-        if (title != null && currentUrl != null && seen.add(currentUrl) && hits.size < limit) {
-            hits += SearchHit(
-                cleanMarkdown(title.orEmpty()).take(200),
-                currentUrl,
-                cleanMarkdown(snippet.toString()).take(400),
-            )
-        }
+        flush()
         return hits
     }
 
@@ -140,14 +157,19 @@ internal object SearchHtml {
     fun parseBing(html: String, limit: Int): List<SearchHit> {
         if (html.isEmpty() || limit <= 0) return emptyList()
         val source = cap(html)
-        val hits = ArrayList<SearchHit>(limit)
-        val seen = HashSet<String>()
+        val initialCap = minOf(limit, MAX_INITIAL_CAPACITY)
+        val hits = ArrayList<SearchHit>(initialCap)
+        val seen = HashSet<String>(initialCap * 2)
         for (block in BING_BLOCK.findAll(source)) {
-            val link = BING_LINK.find(block.value) ?: continue
-            val url = normalizeResultUrl(bingUrl(decodeEntities(link.groupValues[1]))) ?: continue
+            val slice = CharBuffer.wrap(source, block.range.first, block.range.last + 1)
+            val link = BING_LINK.find(slice) ?: continue
+            val rawHref = link.groups[1]?.value.orEmpty()
+            val url = normalizeResultUrl(bingUrl(rawHref)) ?: continue
             if (!seen.add(url)) continue
-            val snippet = BING_SNIPPET.find(block.value)?.let { inlineText(it.groupValues[1]) }.orEmpty()
-            hits += SearchHit(inlineText(link.groupValues[2]).take(200), url, snippet.take(400))
+            val snippet = BING_SNIPPET.find(slice)?.groups?.get(1)?.value
+                ?.let { inlineText(it).take(400) }
+                .orEmpty()
+            hits += SearchHit(inlineText(link.groups[2]?.value.orEmpty()).take(200), url, snippet)
             if (hits.size >= limit) break
         }
         return hits
@@ -161,32 +183,91 @@ internal object SearchHtml {
      */
     fun normalizeResultUrl(raw: String): String? {
         val value = decodeEntities(raw).trim()
-        if (value.isEmpty() || value.length > 2_048) return null
-        if (value.any { it.isWhitespace() || it.isISOControl() }) return null
-        if (value.any { it in "<>\"{}|\\^`" }) return null
-        val parsed = runCatching { java.net.URL(value) }.getOrNull() ?: return null
-        val scheme = parsed.protocol.lowercase()
-        if (scheme != "http" && scheme != "https") return null
+        if (value.isEmpty() || value.length > MAX_URL_CHARS) return null
+        // http/https가 아닌 스킴은 URL 파싱 예외를 만들지 않고 바로 걸러요.
+        if (!value.startsWith("http://", ignoreCase = true) && !value.startsWith("https://", ignoreCase = true)) {
+            return null
+        }
+        for (i in 0 until value.length) {
+            val c = value[i]
+            if (c.isWhitespace() || c.isISOControl() || isInvalidUrlChar(c)) return null
+        }
+        val parsed = runCatching { URL(value) }.getOrNull() ?: return null
         if (parsed.host.isNullOrBlank()) return null
         return value
     }
 
-    private fun inlineText(html: String): String =
-        collapse(decodeEntities(TAG.replace(html, " ")))
-            .replace(Regex("\\s+([.,!?;:)\\]])"), "$1")
+    private fun isInvalidUrlChar(c: Char): Boolean = when (c) {
+        '<', '>', '"', '{', '}', '|', '\\', '^', '`' -> true
+        else -> false
+    }
+
+    private fun inlineText(html: String): String {
+        val stripped = if (html.indexOf('<') >= 0) TAG.replace(html, " ") else html
+        val collapsed = collapse(decodeEntities(stripped))
+        if (collapsed.isEmpty()) return collapsed
+        return SPACE_BEFORE_PUNCT.replace(collapsed, "$1")
+    }
 
     private fun collapse(raw: String): String {
         if (raw.isEmpty()) return ""
-        return WHITESPACE.replace(raw, " ").trim { it.isWhitespace() || it == '\u00A0' }
+        val len = raw.length
+        var start = 0
+        while (start < len && (raw[start].isWhitespace() || isCollapseSpace(raw[start]))) start++
+        if (start == len) return ""
+        var end = len
+        while (end > start && (raw[end - 1].isWhitespace() || isCollapseSpace(raw[end - 1]))) end--
+
+        // 앞뒤 공백 외에 정규화할 연속/특수 공백이 없으면 부분 문자열만 돌려줘요.
+        var needsNormalize = false
+        var prevSpace = false
+        for (i in start until end) {
+            val c = raw[i]
+            if (isCollapseSpace(c)) {
+                if (c != ' ' || prevSpace) {
+                    needsNormalize = true
+                    break
+                }
+                prevSpace = true
+            } else {
+                prevSpace = false
+            }
+        }
+        if (!needsNormalize) {
+            return if (start == 0 && end == len) raw else raw.substring(start, end)
+        }
+
+        val out = StringBuilder(end - start)
+        prevSpace = false
+        for (i in start until end) {
+            val c = raw[i]
+            if (isCollapseSpace(c)) {
+                if (!prevSpace) {
+                    out.append(' ')
+                    prevSpace = true
+                }
+            } else {
+                out.append(c)
+                prevSpace = false
+            }
+        }
+        return out.toString()
+    }
+
+    private fun isCollapseSpace(c: Char): Boolean = when (c) {
+        ' ', '\t', '\n', '\r', '\u000B', '\u000C',
+        '\u00A0', '\u1680', '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+        else -> c in '\u2000'..'\u200A'
     }
 
     private fun cleanMarkdown(raw: String): String {
-        val plain = raw
-            .replace(Regex("\\\\([\\\\`*_{}\\[\\]()#+.!>-])"), "$1")
-            .replace("**", "")
-            .replace("__", "")
-            .replace("`", "")
-            .replace(Regex("^\\s*#+\\s*"), "")
+        if (raw.isEmpty()) return ""
+        var plain = raw
+        if (plain.indexOf('\\') >= 0) plain = MD_ESCAPE.replace(plain, "$1")
+        if (plain.contains("**")) plain = plain.replace("**", "")
+        if (plain.contains("__")) plain = plain.replace("__", "")
+        if (plain.indexOf('`') >= 0) plain = plain.replace("`", "")
+        if (plain.indexOf('#') >= 0) plain = MD_HEADING.replace(plain, "")
         return collapse(decodeEntities(plain))
     }
 
@@ -194,16 +275,24 @@ internal object SearchHtml {
     private fun bingUrl(raw: String): String {
         val decoded = decodeEntities(raw).trim()
         if (!decoded.contains("/ck/a")) return decoded
-        val query = decoded.substringAfter('?', "")
-        for (part in query.split('&')) {
-            if (!part.startsWith("u=")) continue
-            var value = percentDecode(part.substring(2))
-            if (value.startsWith("a1")) value = value.substring(2)
-            val url = runCatching {
-                val padded = value + "=".repeat((4 - value.length % 4) % 4)
-                String(java.util.Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
-            }.getOrNull()
-            if (url != null && url.startsWith("http")) return url
+        val queryStart = decoded.indexOf('?')
+        if (queryStart < 0 || queryStart + 1 >= decoded.length) return decoded
+        var pos = queryStart + 1
+        while (pos <= decoded.length) {
+            val amp = decoded.indexOf('&', pos)
+            val end = if (amp < 0) decoded.length else amp
+            if (end - pos > 2 && decoded[pos] == 'u' && decoded[pos + 1] == '=') {
+                var value = percentDecode(decoded.substring(pos + 2, end))
+                if (value.startsWith("a1")) value = value.substring(2)
+                val url = runCatching {
+                    val pad = (4 - value.length % 4) % 4
+                    val padded = if (pad == 0) value else value + "=".repeat(pad)
+                    String(Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
+                }.getOrNull()
+                if (url != null && url.startsWith("http")) return url
+            }
+            if (amp < 0) break
+            pos = amp + 1
         }
         return decoded
     }
@@ -212,31 +301,44 @@ internal object SearchHtml {
     private fun cleanUrl(raw: String): String {
         val decoded = decodeEntities(raw).trim()
         if (decoded.isEmpty() || !decoded.contains("uddg=")) return decoded
-        val query = decoded.substringAfter('?', "")
-        if (query.isEmpty()) return decoded
-        for (part in query.split('&')) {
-            if (!part.startsWith("uddg=")) continue
-            val target = percentDecode(part.substring("uddg=".length))
-            return target.ifEmpty { decoded }
+        val queryStart = decoded.indexOf('?')
+        if (queryStart < 0 || queryStart + 1 >= decoded.length) return decoded
+        var pos = queryStart + 1
+        while (pos <= decoded.length) {
+            val amp = decoded.indexOf('&', pos)
+            val end = if (amp < 0) decoded.length else amp
+            if (end - pos >= 5 && decoded.regionMatches(pos, "uddg=", 0, 5)) {
+                val target = percentDecode(decoded.substring(pos + 5, end))
+                return target.ifEmpty { decoded }
+            }
+            if (amp < 0) break
+            pos = amp + 1
         }
         return decoded
     }
 
-    private fun percentDecode(value: String): String =
-        try {
-            URLDecoder.decode(value, Charsets.UTF_8.name())
+    private fun percentDecode(value: String): String {
+        if (value.indexOf('%') < 0 && value.indexOf('+') < 0) return value
+        return try {
+            URLDecoder.decode(value, "UTF-8")
         } catch (error: IllegalArgumentException) {
             value
         }
+    }
 
-    private fun numericEntity(raw: String): String? {
+    private fun numericEntity(body: String): String? {
         val code = try {
-            if (raw.startsWith("x") || raw.startsWith("X")) raw.substring(1).toInt(16) else raw.toInt()
+            val c1 = body[1]
+            if (c1 == 'x' || c1 == 'X') body.substring(2).toInt(16) else body.substring(1).toInt()
         } catch (error: NumberFormatException) {
             return null
         }
         if (code <= 0 || code > 0x10FFFF || code in 0xD800..0xDFFF) return null
-        return StringBuilder(2).appendCodePoint(code).toString()
+        return if (Character.isBmpCodePoint(code)) {
+            code.toChar().toString()
+        } else {
+            String(Character.toChars(code))
+        }
     }
 
     private fun cap(html: String): String =
