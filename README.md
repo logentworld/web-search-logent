@@ -7,7 +7,7 @@ Brave Search API → DuckDuckGo HTML → Jina DuckDuckGo lite → Bing 순으로
 - 저장소: <https://github.com/logentworld/web-search-logent> (`logent` 브랜치)
 - 플러그인 id: `com.sleepysoong.logent.web-search`
 - 도구 이름: `web_search`
-- 공개 API: `com.sleepysoong.logent:logent-plugin-api:4.0.0`
+- 공개 API: `com.sleepysoong.logent:logent-plugin-api:5.0.1`
 
 `logent-plugin.json`을 `scripts/plugin-pack.py build --definition logent-plugin.json`의
 공통 정의로 사용해요. 플러그인 key는 `sleepysoong:web_search`, `dependencies`는 `[]`예요.
@@ -25,17 +25,17 @@ key와 의존성에서 생성한 manifest의 `requires`는 `manifest.txt`에 기
 
 ## 설정
 
-| 키 | 종류 | 기본값 | 설명 |
-|---|---|---|---|
-| `brave_api_key` | `SECRET` | 빈 값 | Brave Search API 키예요. 비워 두면 무키 공급자로 폴백해요. |
+| 키              | 종류     | 기본값 | 설명                                                       |
+| --------------- | -------- | ------ | ---------------------------------------------------------- |
+| `brave_api_key` | `SECRET` | 빈 값  | Brave Search API 키예요. 비워 두면 무키 공급자로 폴백해요. |
 
 ## 입력
 
-| 필드 | 타입 | 필수 | 기본값 | 설명 |
-|---|---|---|---|---|
-| `query` | string | 예 | - | 검색어예요. 최대 300자예요. |
-| `limit` | integer | 아니요 | 5 | 결과 수예요. 1~10 범위로 제한해요. |
-| `recency` | string | 아니요 | - | `day`, `week`, `month`, `year` 중 하나예요. |
+| 필드      | 타입    | 필수   | 기본값 | 설명                                        |
+| --------- | ------- | ------ | ------ | ------------------------------------------- |
+| `query`   | string  | 예     | -      | 검색어예요. 최대 300자예요.                 |
+| `limit`   | integer | 아니요 | 5      | 결과 수예요. 1~10 범위로 제한해요.          |
+| `recency` | string  | 아니요 | -      | `day`, `week`, `month`, `year` 중 하나예요. |
 
 ## 동작
 
@@ -61,11 +61,17 @@ key와 의존성에서 생성한 manifest의 `requires`는 `manifest.txt`에 기
 ## 개발
 
 ```bash
+# 로컬 Git 훅 활성화(pre-commit: 금지 경로·매니페스트·잠금·포맷, pre-push: 테스트·lint)
+./scripts/install-hooks.sh
+
 # JVM 단위 테스트와 lint
-./scripts/test.sh
+./scripts/test.sh -PlogentPluginApiMavenLocal=true
 
 # .lpg 플러그인 패키지 만들기
 ./scripts/build.sh -PlogentPluginApiMavenLocal=true
+
+# 테스트·빌드·버전업·태그·푸시·GitHub 릴리스
+./scripts/release.sh <x.y.z> 'type: English summary' '한국어 해요체 본문' -PlogentPluginApiMavenLocal=true
 ```
 
 산출물은 `build/dist/logent-web-search-v<VERSION>.lpg` 하나예요.
