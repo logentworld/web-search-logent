@@ -9,6 +9,7 @@ internal class FakeTransport : SearchTransport {
         val url: String,
         val headers: Map<String, String>,
         val body: String?,
+        val protectedHeaders: Set<String> = emptySet(),
     )
 
     val calls = mutableListOf<Call>()
@@ -19,8 +20,9 @@ internal class FakeTransport : SearchTransport {
         url: String,
         headers: Map<String, String>,
         body: String?,
+        protectedHeaders: Set<String>,
     ): Result<SearchHttpResponse> {
-        val call = Call(method, url, headers, body)
+        val call = Call(method, url, headers, body, protectedHeaders)
         calls += call
         return respond(call)
     }

@@ -12,6 +12,7 @@ internal class FakePluginHost(
     val settings: MutableMap<String, String> = mutableMapOf(),
 ) : PluginHost {
     val requests = mutableListOf<PluginHttpRequest>()
+    val protectedHeaderCalls = mutableListOf<Pair<PluginHttpRequest, Set<String>>>()
     val progressMessages = mutableListOf<String>()
     var respond: (PluginHttpRequest) -> Result<PluginHttpResponse> = {
         Result.failure(IllegalStateException("HTTP 응답이 없어요."))
@@ -33,6 +34,15 @@ internal class FakePluginHost(
 
     override suspend fun http(request: PluginHttpRequest): Result<PluginHttpResponse> {
         requests += request
+        return respond(request)
+    }
+
+    override suspend fun http(
+        request: PluginHttpRequest,
+        protectedHeaders: Set<String>,
+    ): Result<PluginHttpResponse> {
+        requests += request
+        protectedHeaderCalls += request to protectedHeaders
         return respond(request)
     }
 }

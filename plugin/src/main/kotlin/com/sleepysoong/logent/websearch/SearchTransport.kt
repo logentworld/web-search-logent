@@ -21,6 +21,7 @@ internal interface SearchTransport {
         url: String,
         headers: Map<String, String>,
         body: String?,
+        protectedHeaders: Set<String> = emptySet(),
     ): Result<SearchHttpResponse>
 }
 
@@ -38,19 +39,24 @@ internal class HostSearchTransport(
         url: String,
         headers: Map<String, String>,
         body: String?,
+        protectedHeaders: Set<String>,
     ): Result<SearchHttpResponse> {
         val target = host() ?: return Result.failure(
             IllegalStateException("플러그인 호스트가 준비되지 않았어요."),
         )
-        return target.http(
-            PluginHttpRequest(
-                method = method,
-                url = url,
-                headers = headers,
-                body = body,
-                timeoutSeconds = WebSearchClient.TIMEOUT_SECONDS,
-                maxResponseBytes = WebSearchClient.MAX_RESPONSE_BYTES,
-            ),
-        ).map { SearchHttpResponse(it.status, it.body) }
+        val request = PluginHttpRequest(
+            method = method,
+            url = url,
+            headers = headers,
+            body = body,
+            timeoutSeconds = WebSearchClient.TIMEOUT_SECONDS,
+            maxResponseBytes = WebSearchClient.MAX_RESPONSE_BYTES,
+        )
+        val response = if (protectedHeaders.isNotEmpty()) {
+            target.http(request, protectedHeaders)
+        } else {
+            target.http(request)
+        }
+        return response.map { SearchHttpResponse(it.status, it.body) }
     }
 }

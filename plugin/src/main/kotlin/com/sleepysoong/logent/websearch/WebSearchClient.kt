@@ -1,6 +1,7 @@
 package com.sleepysoong.logent.websearch
 
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -31,7 +32,13 @@ internal class WebSearchClient(
         val encodedQuery = URLEncoder.encode(query, "UTF-8")
         val key = runCatching { braveApiKey() }.getOrNull().orEmpty().trim()
         if (key.isNotBlank()) {
-            val brave = runCatching { braveSearch(encodedQuery, limit, recency, key) }.getOrNull()
+            val brave = try {
+                braveSearch(encodedQuery, limit, recency, key)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             if (brave != null && brave.hits.isNotEmpty()) return brave
         }
         return duckDuckGo(encodedQuery, limit, recency)
@@ -61,6 +68,7 @@ internal class WebSearchClient(
                 "Accept-Language" to ACCEPT_LANGUAGE,
             ),
             body = null,
+            protectedHeaders = BRAVE_PROTECTED_HEADERS,
         ) ?: return SearchOutcome(0, emptyList(), "Brave")
         if (response.status !in 200..299) return SearchOutcome(response.status, emptyList(), "Brave")
         val results = runCatching {
@@ -147,7 +155,8 @@ internal class WebSearchClient(
         url: String,
         headers: Map<String, String>,
         body: String?,
-    ): SearchHttpResponse? = transport.execute(method, url, headers, body).getOrNull()
+        protectedHeaders: Set<String> = emptySet(),
+    ): SearchHttpResponse? = transport.execute(method, url, headers, body, protectedHeaders).getOrNull()
 
     private fun inlineText(value: String): String {
         if (value.isEmpty()) return ""
@@ -160,6 +169,7 @@ internal class WebSearchClient(
         const val MAX_RESPONSE_BYTES = 1024 * 1024
 
         private const val ACCEPT_LANGUAGE = "ko-KR,ko;q=0.9,en;q=0.8"
+        private val BRAVE_PROTECTED_HEADERS = setOf("X-Subscription-Token")
         private val BRAVE_TAG = Regex("<[^>]+>")
         private val BRAVE_WHITESPACE = Regex("\\s+")
 
@@ -186,7 +196,10 @@ internal object WebSearchFormatter {
     private const val SUFFIX = "\n</untrusted_web>"
     private const val FOOTER = "필요한 페이지는 web_fetch 또는 web_research로 본문을 읽으세요."
     private const val OVERFLOW_MARGIN = 64
-    private val WEB_BOUNDARY = Regex("</?untrusted_web>", RegexOption.IGNORE_CASE)
+    private const val NAMES =
+        "untrusted_tool|untrusted_web|untrusted_skill|session_state|available_skills|persistent_memory|self_harness"
+    private val TAG = Regex("<\\s*/?\\s*(?:$NAMES)\\b[^<>]{0,4000}>", RegexOption.IGNORE_CASE)
+    private val TAG_START = Regex("<\\s*/?\\s*(?:$NAMES)\\b", RegexOption.IGNORE_CASE)
 
     fun format(query: String, found: SearchOutcome): String {
         val budget = (MAX_TOOL_TEXT - PREFIX.length - SUFFIX.length).coerceAtLeast(0)
@@ -234,13 +247,25 @@ internal object WebSearchFormatter {
         }
     }
 
-    /** 페이지가 신뢰 경계를 조기 종료하지 못하게 태그만 무력화하고 나머지 문자는 보존해요. */
+    /** 페이지가 신뢰 경계를 조기 종료하지 못하게 경계 태그 모양만 글자로 무력화하고 나머지 문자는 보존해요. */
     internal fun escape(value: String): String {
-        if (!value.contains("untrusted_web", ignoreCase = true)) return value
-        return WEB_BOUNDARY.replace(value) { match ->
-            if (match.value.startsWith("</")) "&lt;/untrusted_web&gt;" else "&lt;untrusted_web&gt;"
-        }
+        if ('<' !in value || !mayContainBoundaryTag(value)) return value
+        val whole = TAG.replace(value) { match -> neutralize(match.value) }
+        if ('<' !in whole) return whole
+        return TAG_START.replace(whole) { match -> "&lt;" + match.value.substring(1) }
     }
+
+    private fun mayContainBoundaryTag(text: String): Boolean =
+        text.indexOf("untrusted_", ignoreCase = true) >= 0 ||
+            text.indexOf("session_state", ignoreCase = true) >= 0 ||
+            text.indexOf("available_skills", ignoreCase = true) >= 0 ||
+            text.indexOf("persistent_memory", ignoreCase = true) >= 0 ||
+            text.indexOf("self_harness", ignoreCase = true) >= 0
+
+    private fun neutralize(tag: String): String = tag
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
 
     internal fun truncate(text: String, max: Int = MAX_TOOL_TEXT, notice: String = TRUNCATE_NOTICE): String {
         if (text.length <= max) return text

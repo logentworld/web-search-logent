@@ -1,6 +1,7 @@
 package com.sleepysoong.logent.websearch
 
 import com.sleepysoong.logent.plugin.LogentPlugin
+import com.sleepysoong.logent.plugin.PLUGIN_API_VERSION
 import com.sleepysoong.logent.plugin.PluginHost
 import com.sleepysoong.logent.plugin.PluginSetting
 import com.sleepysoong.logent.plugin.PluginSettingKind
@@ -25,7 +26,7 @@ class WebSearchPlugin : LogentPlugin {
     override val id: String = "com.sleepysoong.logent.web-search"
     override val name: String = "Web Search"
     override val version: String = BuildConfig.PLUGIN_VERSION
-    override val apiVersion: Int = 4
+    override val apiVersion: Int = PLUGIN_API_VERSION
 
     @Volatile
     private var host: PluginHost? = null
@@ -89,7 +90,7 @@ class WebSearchPlugin : LogentPlugin {
 
         val TOOL_ACCESS = setOf(ToolAccess.READ_ONLY)
         val MISSING_QUERY_RESULT = ToolResult("query가 필요해요.", isError = true)
-        val QUERY_TOO_LONG_RESULT = ToolResult("검색어가 너무 깁니다.", isError = true)
+        val QUERY_TOO_LONG_RESULT = ToolResult("검색어가 너무 길어요.", isError = true)
 
         val SETTINGS = listOf(
             PluginSetting(
@@ -104,9 +105,9 @@ class WebSearchPlugin : LogentPlugin {
 
         val TOOL_SPEC = toolSpec(
             name = "web_search",
-            description = "Brave Search API → DuckDuckGo → Jina → Bing 순으로 웹을 검색해 제목·URL·요약을 돌려준다. " +
-                "Brave 키는 설정에 있으면 쓰고, 없으면 무키 경로로 폴백한다. " +
-                "결과가 없거나 차단되면 web_fetch로 공식 문서 URL을 직접 읽어라. 출처를 인용할 때 URL을 사용한다.",
+            description = "Brave Search API → DuckDuckGo → Jina → Bing 순으로 웹을 검색해 제목·URL·요약을 돌려줘요. " +
+                "Brave 키는 설정에 있으면 쓰고, 없으면 무키 경로로 폴백해요. " +
+                "결과가 없거나 차단되면 web_fetch로 공식 문서 URL을 직접 읽어 보세요. 출처를 인용할 때 URL을 사용해요.",
             required = listOf("query"),
         ) {
             stringProperty("query", "검색어")

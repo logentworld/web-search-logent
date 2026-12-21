@@ -1,5 +1,6 @@
 package com.sleepysoong.logent.websearch
 
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -37,6 +38,7 @@ class WebSearchClientTest {
         transport.respond = { call ->
             assertEquals("https://api.search.brave.com/res/v1/web/search?q=kotlin+docs&count=5&safesearch=moderate", call.url)
             assertEquals("secret-key", call.headers["X-Subscription-Token"])
+            assertEquals(setOf("X-Subscription-Token"), call.protectedHeaders)
             assertEquals("GET", call.method)
             Result.success(SearchHttpResponse(200, braveJson))
         }
@@ -212,5 +214,27 @@ class WebSearchClientTest {
         assertFalse(found.toString().contains("super-secret-token"))
         assertTrue(transport.calls.first().url.contains("q=kotlin"))
         assertFalse(transport.calls.first().url.contains("super-secret-token"))
+    }
+
+    @Test
+    fun `Brave 검색이 취소되면 DuckDuckGo로 폴백하지 않고 취소 예외를 전파해요`() {
+        val transport = FakeTransport()
+        transport.respond = { call ->
+            if (call.url.startsWith("https://api.search.brave.com")) {
+                throw CancellationException("검색 취소")
+            }
+            Result.success(SearchHttpResponse(200, ddgHtml))
+        }
+
+        val thrown = try {
+            transport.searchOnce("kotlin", key = "secret-key")
+            null
+        } catch (e: CancellationException) {
+            e
+        }
+
+        assertTrue("CancellationException이 전파되어야 해요.", thrown != null)
+        assertEquals(1, transport.calls.size)
+        assertTrue(transport.calls.single().url.startsWith("https://api.search.brave.com"))
     }
 }
